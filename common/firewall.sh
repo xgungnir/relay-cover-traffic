@@ -14,20 +14,24 @@ read_firewall_backend() {
 }
 
 inspect_firewall_backends() {
-  local rules cmd
+  local rules cmd matches
   FIREWALL_NFT_AVAILABLE=0
   FIREWALL_NFT_RULES=0
   FIREWALL_LEGACY_AVAILABLE=0
   FIREWALL_LEGACY_RULES=0
+  FIREWALL_NFT_TABLES=""
+  FIREWALL_LEGACY_DETAILS=""
 
   if command -v nft >/dev/null 2>&1; then
     require_cmd jq
     rules="$(nft -j list ruleset)" || die "cannot inspect nftables rules; refusing to guess backend"
     jq -e '.nftables | type == "array"' <<<"$rules" >/dev/null || die "invalid nftables inspection output"
     FIREWALL_NFT_AVAILABLE=1
-    if jq -e '[.nftables[] | (.rule // .chain // empty) |
+    FIREWALL_NFT_TABLES="$(jq -r '[.nftables[] | (.rule // .chain // empty) |
       select((.table != "relay_cover_traffic" and .table != "vps_relay_dummy") or .family != "inet") |
-      select(has("expr") or (.policy? == "drop"))] | length > 0' <<<"$rules" >/dev/null; then
+      select(has("expr") or (.policy? == "drop")) | [.family, .table] | join(" ")] |
+      unique[]' <<<"$rules")" || die "cannot identify nftables rules"
+    if [[ -n "$FIREWALL_NFT_TABLES" ]]; then
       FIREWALL_NFT_RULES=1
     fi
   fi
@@ -36,15 +40,37 @@ inspect_firewall_backends() {
     command -v "$cmd" >/dev/null 2>&1 || continue
     rules="$("$cmd")" || die "cannot inspect $cmd rules; refusing to guess backend"
     FIREWALL_LEGACY_AVAILABLE=1
-    if awk '
-      /^:/ && $2 == "DROP" { found=1 }
-      /^-A / && $2 != "RELAY_COVER_TRAFFIC" && $2 != "VPS_RELAY_DUMMY" &&
-        $0 !~ /-j (RELAY_COVER_TRAFFIC|VPS_RELAY_DUMMY)( |$)/ { found=1 }
-      END { exit !found }
-    ' <<<"$rules"; then
+    matches="$(awk '
+      function owned(chain) {
+        return chain == "RELAY_COVER_TRAFFIC" || chain == "VPS_RELAY_DUMMY"
+      }
+      BEGIN { table="filter" }
+      /^\*/ { table=substr($1,2) }
+      /^:/ && $2 == "DROP" { print table ": " $0 }
+      /^-A / {
+        if (table == "filter" && owned($2)) next
+        if (table == "filter" && $2 == "INPUT") {
+          for (i=3; i<NF; i++)
+            if (($i == "-j" || $i == "-g") && owned($(i+1))) next
+        }
+        print table ": " $0
+      }
+    ' <<<"$rules")" || die "cannot identify $cmd rules"
+    if [[ -n "$matches" ]]; then
       FIREWALL_LEGACY_RULES=1
+      FIREWALL_LEGACY_DETAILS+="$(printf '%s\n' "$matches" | sed "s/^/$cmd /")"$'\n'
     fi
   done
+}
+
+report_firewall_backends() {
+  local recorded
+  recorded="$(read_firewall_backend)" || return 1
+  inspect_firewall_backends
+  printf 'Recorded backend: %s\n' "${recorded:-none}"
+  printf 'nftables available: %s\n' "$FIREWALL_NFT_AVAILABLE"
+  printf 'Other nftables tables with rules: %s\n' "${FIREWALL_NFT_TABLES:-none}"
+  printf 'Other legacy rules and policies: %s\n' "${FIREWALL_LEGACY_DETAILS:-none}"
 }
 
 select_firewall_backend() {

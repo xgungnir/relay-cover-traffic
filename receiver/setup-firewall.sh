@@ -214,7 +214,7 @@ UNIT
 }
 
 apply_nftables_rules() (
-  local entry candidate
+  local entry candidate retired_table="${1:-}"
   require_cmd nft install mktemp chmod
   install -d -m 0755 "$NFT_INCLUDE_DIR"
   candidate="$(mktemp "$NFT_INCLUDE_DIR/.receiver-rules.XXXXXX")"
@@ -222,6 +222,9 @@ apply_nftables_rules() (
   {
     if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
       printf 'delete table inet %s\n' "$NFT_TABLE"
+    fi
+    if [[ -n "$retired_table" ]]; then
+      printf 'delete table inet %s\n' "$retired_table"
     fi
     cat <<NFT
 table inet ${NFT_TABLE} {
@@ -248,6 +251,125 @@ NFT
   nft -f "$candidate" || return 1
   log "INFO" "applied project nftables table atomically; global nftables service/config unchanged"
   log "WARN" "Other firewall chains can still block allowed receiver traffic; integrate allows into existing default-deny policies."
+)
+
+prepare_legacy_migration() {
+  local snapshot="$1" remove="$2" restore="$3"
+  awk -v remove="$remove" -v restore="$restore" '
+    function owned(chain) {
+      return chain == "RELAY_COVER_TRAFFIC" || chain == "VPS_RELAY_DUMMY"
+    }
+    /^\*/ { filter = ($1 == "*filter") }
+    !filter { next }
+    /^:/ && owned(substr($1, 2)) {
+      chains[++chain_count] = substr($1, 2)
+      definitions[chain_count] = $0
+    }
+    $1 == "-A" && owned($2) { project_rules[++rule_count] = $0; next }
+    $1 == "-A" {
+      if ($2 == "INPUT") input_position++
+      for (i = 3; i < NF; i++) {
+        if (($i == "-j" || $i == "-g") && owned($(i+1))) {
+          if ($2 != "INPUT") { unsupported = 1; exit }
+          jumps[++jump_count] = substr($0, length("-A INPUT ") + 1)
+          positions[jump_count] = input_position
+          break
+        }
+      }
+    }
+    END {
+      if (unsupported) exit 1
+      if (!chain_count) exit
+      print "*filter" > remove
+      print "*filter" > restore
+      for (i = 1; i <= jump_count; i++) print "-D INPUT " jumps[i] > remove
+      for (i = 1; i <= chain_count; i++) print "-F " chains[i] > remove
+      for (i = 1; i <= chain_count; i++) print "-X " chains[i] > remove
+      for (i = 1; i <= chain_count; i++) print definitions[i] > restore
+      for (i = 1; i <= rule_count; i++) print project_rules[i] > restore
+      for (i = 1; i <= jump_count; i++)
+        print "-I INPUT " positions[i] " " jumps[i] > restore
+      print "COMMIT" > remove
+      print "COMMIT" > restore
+    }
+  ' "$snapshot"
+}
+
+migrate_to_nftables() (
+  local backup family table installed_port retired_table=""
+  local -a legacy_changed=()
+  local nft_changed=0 committed=0
+  require_cmd nft iptables-legacy-save ip6tables-legacy-save \
+    iptables-legacy-restore ip6tables-legacy-restore
+  inspect_firewall_backends
+  if (( FIREWALL_LEGACY_RULES )); then
+    printf '%s' "$FIREWALL_LEGACY_DETAILS" >&2
+    die "migrate the listed host legacy policies before migrating the receiver"
+  fi
+  for table in /etc/iptables/rules.v4 /etc/iptables/rules.v6; do
+    if [[ -f "$table" ]] && grep -Eq '(^|[[:space:]:])(RELAY_COVER_TRAFFIC|VPS_RELAY_DUMMY)([[:space:]]|$)' "$table"; then
+      die "remove saved receiver legacy rules from $table before migrating"
+    fi
+  done
+  if [[ -f "$ENV_FILE" ]]; then
+    installed_port="$(unset COVER_RECEIVER_PORT; load_env_file "$ENV_FILE"; printf '%s' "${COVER_RECEIVER_PORT:-}")"
+    [[ "$installed_port" == "$COVER_RECEIVER_PORT" ]] ||
+      die "configured and installed ports differ; restore the installed port before migrating"
+  fi
+
+  backup="$(mktemp -d)"
+  rollback_migration() {
+    local status=$? family failed=0
+    trap - EXIT
+    if (( committed == 0 )); then
+      for family in "${legacy_changed[@]}"; do
+        "${family}-restore" -w 5 --noflush < "$backup/$family.restore" || failed=1
+      done
+      # Keep the new whitelist in place if restoring the legacy whitelist failed.
+      if (( nft_changed && !failed )); then
+        nft -f "$backup/nft.restore" || failed=1
+      fi
+      if (( failed )); then
+        log "ERROR" "rollback incomplete; recovery files are in $backup"
+        exit 1
+      fi
+    fi
+    rm -rf -- "$backup"
+    exit "$status"
+  }
+  trap rollback_migration EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  for family in iptables-legacy ip6tables-legacy; do
+    "${family}-save" -t filter > "$backup/$family.snapshot"
+    prepare_legacy_migration "$backup/$family.snapshot" "$backup/$family.remove" "$backup/$family.restore" ||
+      die "unsupported references to receiver chains in $family"
+    if [[ -s "$backup/$family.remove" ]]; then
+      "${family}-restore" -w 5 --noflush --test < "$backup/$family.remove"
+    fi
+  done
+  printf 'delete table inet %s\n' "$NFT_TABLE" > "$backup/nft.restore"
+  if nft list table inet "$NFT_TABLE" > "$backup/nft.current" 2>/dev/null; then
+    cat "$backup/nft.current" >> "$backup/nft.restore"
+  fi
+  if nft list table inet vps_relay_dummy > "$backup/nft.retired" 2>/dev/null; then
+    retired_table=vps_relay_dummy
+    cat "$backup/nft.retired" >> "$backup/nft.restore"
+  fi
+
+  apply_nftables_rules "$retired_table"
+  nft_changed=1
+  for family in iptables-legacy ip6tables-legacy; do
+    if [[ -s "$backup/$family.remove" ]]; then
+      "${family}-restore" -w 5 --noflush < "$backup/$family.remove"
+      legacy_changed+=("$family")
+    fi
+  done
+  printf 'nftables\n' > "$backup/backend"
+  install_private_file_atomically "$backup/backend" "$FIREWALL_BACKEND_FILE"
+  committed=1
+  log "INFO" "receiver firewall migration to nftables complete"
 )
 
 apply_iptables_legacy_rules() {
@@ -297,7 +419,21 @@ if [[ "${RELAY_SETUP_FIREWALL_SOURCE_ONLY:-0}" == "1" ]]; then
   return 0 2>/dev/null || exit 0
 fi
 
+case "$#:${1:-}:${2:-}" in
+  0::|1:--check:|2:--migrate-to:nftables) ;;
+  1:--help:|1:-h:)
+    printf 'Usage: %s [--check | --migrate-to nftables]\n' "$0"
+    exit 0
+    ;;
+  *) die "usage: $0 [--check | --migrate-to nftables]" ;;
+esac
+
 require_root
+if [[ "${1:-}" == "--check" ]]; then
+  report_firewall_backends
+  exit
+fi
+
 require_cmd flock
 exec 9>/run/lock/relay-cover-receiver-firewall.lock
 flock -w 30 9 || die "receiver firewall operation is busy"
@@ -305,6 +441,11 @@ load_env_file "$ENV_SOURCE"
 require_env COVER_RECEIVER_PORT
 validate_port "$COVER_RECEIVER_PORT" || die "invalid COVER_RECEIVER_PORT: $COVER_RECEIVER_PORT"
 load_whitelists
+
+if [[ "${1:-}" == "--migrate-to" ]]; then
+  migrate_to_nftables
+  exit
+fi
 
 BACKEND="$(select_firewall_backend)"
 log "INFO" "selected firewall backend: $BACKEND"
